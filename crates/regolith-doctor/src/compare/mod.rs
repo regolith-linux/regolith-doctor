@@ -4,10 +4,10 @@
 //! a recording attached by `--from-snapshot`/`--to-snapshot`, or asking
 //! the running session when the root is `/`), or a snapshot directory that
 //! carries probe answers only. Every area projects one of the doctor's
-//! models (sources, dpkg status, the resolvers behind `keys`, `settings`
-//! and `session`, the check registry, the probes' view) onto changes whose
-//! identity never involves a line number. `compare` reads and never
-//! writes.
+//! models (apt sources or dnf repositories, dpkg status or rpm database,
+//! the resolvers behind `keys`, `settings` and `session`, the check
+//! registry, the probes' view) onto changes whose identity never involves
+//! a line number. `compare` reads and never writes.
 
 mod change;
 mod findings;
@@ -22,6 +22,7 @@ mod system;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use doctor_core::installed::PackageSystem;
 use doctor_core::probe::{LiveEnv, Probes, snapshot};
 use doctor_core::registry::installed_sessions;
 use doctor_core::{Context, ExitStatus, FileKind, RootFs, Session};
@@ -202,6 +203,56 @@ struct Roots<'a> {
     sessions: Vec<Session>,
 }
 
+impl Roots<'_> {
+    /// The package system of each side, `from` first, by its os-release
+    /// file.
+    fn package_systems(&self) -> Result<[PackageSystem; 2], Failure> {
+        let system = |(side, cx): &(&Side, Context)| {
+            self::side(side, PackageSystem::of(&cx.fs).map_err(|e| e.to_string()))
+        };
+        Ok([system(&self.from)?, system(&self.to)?])
+    }
+
+    /// Whether both sides keep their packages with rpm.
+    fn both_rpm(&self) -> Result<bool, Failure> {
+        Ok(self.package_systems()? == [PackageSystem::Rpm; 2])
+    }
+
+    /// Why an area that reads files cannot be compared between these two
+    /// roots: `packages` and `sources` compare one package system's
+    /// records, so the sides must keep their packages with the same one
+    /// (`package-systems-differ`); on rpm systems `sources` reads dnf's
+    /// configuration as the DNF checks do, which they do not do for the
+    /// RHEL family (`needs-fedora`).
+    fn unmet(&self, area: CompareArea) -> Result<Option<&'static str>, Failure> {
+        if !matches!(area, CompareArea::Packages | CompareArea::Sources) {
+            return Ok(None);
+        }
+        Ok(match self.package_systems()? {
+            [PackageSystem::Dpkg, PackageSystem::Dpkg] => None,
+            [PackageSystem::Rpm, PackageSystem::Rpm] if area == CompareArea::Packages => None,
+            [PackageSystem::Rpm, PackageSystem::Rpm] => {
+                let reads = |(side, cx): &(&Side, Context)| {
+                    self::side(
+                        side,
+                        doctor_checks::dnf::reads_repositories(&cx.fs).map_err(|e| e.to_string()),
+                    )
+                };
+                (!(reads(&self.from)? && reads(&self.to)?)).then_some(NEEDS_FEDORA)
+            }
+            _ => Some(PACKAGE_SYSTEMS_DIFFER),
+        })
+    }
+}
+
+/// The reason for skipping `packages` and `sources` when one side keeps
+/// its packages with dpkg and the other with rpm.
+const PACKAGE_SYSTEMS_DIFFER: &str = "package-systems-differ";
+
+/// The reason for skipping `sources` on an rpm system whose dnf
+/// configuration the DNF checks do not read (the RHEL family).
+const NEEDS_FEDORA: &str = "needs-fedora";
+
 fn context(side: &Side, fs: &RootFs, home: Option<&Path>) -> Context {
     Context {
         fs: fs.clone(),
@@ -226,9 +277,17 @@ fn compare_roots(
             &side(a_side, system::read(a))?,
             &side(b_side, system::read(b))?,
         ),
-        CompareArea::Packages => packages::diff(
-            &side(a_side, packages::read(a))?,
-            &side(b_side, packages::read(b))?,
+        CompareArea::Packages => {
+            let read = if roots.both_rpm()? {
+                packages::read_rpm
+            } else {
+                packages::read
+            };
+            packages::diff(&side(a_side, read(a))?, &side(b_side, read(b))?, all)
+        }
+        CompareArea::Sources if roots.both_rpm()? => sources::diff_dnf(
+            &side(a_side, sources::read_dnf(a))?,
+            &side(b_side, sources::read_dnf(b))?,
             all,
         ),
         CompareArea::Sources => sources::diff(
@@ -313,6 +372,10 @@ pub fn compare(global: &Global, args: &CompareArgs<'_>) -> Result<ExitStatus, Fa
                 skipped.push(Skipped::area(Some(area), "needs-root"));
                 continue;
             };
+            if let Some(reason) = roots.unmet(area)? {
+                skipped.push(Skipped::area(Some(area), reason));
+                continue;
+            }
             changes.extend(compare_roots(
                 area,
                 roots,
@@ -359,12 +422,43 @@ pub fn compare(global: &Global, args: &CompareArgs<'_>) -> Result<ExitStatus, Fa
     } else {
         print_text(&document);
     }
-    // Status 1 says the two sides differ.
-    Ok(if document.changes.is_empty() {
-        ExitStatus::Clean
-    } else {
+    // Status 1 says the two sides differ. When every area asked for was
+    // skipped nothing was compared, and status 0 would say they agree.
+    Ok(if !document.changes.is_empty() {
         ExitStatus::Warnings
+    } else if document.areas.is_empty() {
+        ExitStatus::Failure
+    } else {
+        ExitStatus::Clean
     })
+}
+
+/// What an area-level reason means, for the text form.
+fn explain(skipped: &Skipped) -> Option<&'static str> {
+    if skipped.check.is_some() || skipped.probe.is_some() {
+        return None;
+    }
+    Some(match (skipped.area, skipped.reason.as_str()) {
+        (None, "no-home") => "the home is not a directory in every root side",
+        (Some(_), "needs-root") => "a snapshot side has no files",
+        (Some(_), "needs-session") => "a side has no session data",
+        (Some(_), PACKAGE_SYSTEMS_DIFFER) => {
+            "one side keeps its packages with dpkg, the other with rpm"
+        }
+        (Some(CompareArea::Sources), NEEDS_FEDORA) => {
+            "a side is in the RHEL family, whose dnf configuration is not read"
+        }
+        _ => return None,
+    })
+}
+
+/// The areas skipped as a whole, in area order.
+fn skipped_areas(doc: &Document) -> Vec<&'static str> {
+    doc.skipped
+        .iter()
+        .filter(|s| s.check.is_none() && s.probe.is_none())
+        .filter_map(|s| s.area.map(CompareArea::name))
+        .collect()
 }
 
 fn describe(name: &str, side: &SideDoc) -> String {
@@ -407,19 +501,123 @@ fn print_text(doc: &Document) {
             .or(s.probe.as_deref())
             .map(|w| format!(" {w}"))
             .unwrap_or_default();
-        println!("skipped {area}{what}: {}", s.reason);
+        let why = explain(s).map(|w| format!(" ({w})")).unwrap_or_default();
+        println!("skipped {area}{what}: {}{why}", s.reason);
     }
-    let total = doc.summary.total();
-    let mut line = format!("{total} change{}", if total == 1 { "" } else { "s" });
-    let parts = doc.summary.describe();
-    if !parts.is_empty() {
-        line.push_str(&format!(" ({})", parts.join("; ")));
+    println!("{}", summary_line(doc));
+}
+
+/// The last line of the text form: the changes, or `nothing compared`
+/// when every area asked for was skipped, then the areas skipped, so that
+/// a skipped area never reads as one without changes.
+fn summary_line(doc: &Document) -> String {
+    let skipped = skipped_areas(doc);
+    let mut line = if doc.areas.is_empty() {
+        "nothing compared".to_owned()
+    } else {
+        let total = doc.summary.total();
+        let mut line = format!("{total} change{}", if total == 1 { "" } else { "s" });
+        let parts = doc.summary.describe();
+        if !parts.is_empty() {
+            line.push_str(&format!(" ({})", parts.join("; ")));
+        }
+        if let Some(n) = doc.summary.persisting() {
+            line.push_str(&format!(
+                ", {n} finding{} persisting",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        line
+    };
+    if !skipped.is_empty() {
+        line.push_str(&format!("; skipped: {}", skipped.join(", ")));
     }
-    if let Some(n) = doc.summary.persisting() {
-        line.push_str(&format!(
-            ", {n} finding{} persisting",
-            if n == 1 { "" } else { "s" }
-        ));
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn document(areas: &[CompareArea], skipped: Vec<Skipped>, changes: Vec<Change>) -> Document {
+        let side = || SideDoc {
+            root: Some("/".into()),
+            snapshot: None,
+            home: None,
+            session: None,
+        };
+        let persisting = areas.contains(&CompareArea::Findings).then_some(2);
+        Document {
+            schema_version: SCHEMA_VERSION,
+            from: side(),
+            to: side(),
+            areas: areas.to_vec(),
+            summary: Summary::new(&changes, persisting),
+            skipped,
+            changes,
+        }
     }
-    println!("{line}");
+
+    #[test]
+    fn a_run_whose_areas_were_all_skipped_compared_nothing() {
+        let doc = document(
+            &[],
+            vec![
+                Skipped::area(Some(CompareArea::Packages), PACKAGE_SYSTEMS_DIFFER),
+                Skipped::area(Some(CompareArea::Sources), NEEDS_FEDORA),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            summary_line(&doc),
+            "nothing compared; skipped: packages, sources"
+        );
+        assert_eq!(
+            explain(&doc.skipped[0]),
+            Some("one side keeps its packages with dpkg, the other with rpm")
+        );
+        assert_eq!(
+            explain(&doc.skipped[1]),
+            Some("a side is in the RHEL family, whose dnf configuration is not read")
+        );
+    }
+
+    #[test]
+    fn skipped_areas_follow_the_changes_but_checks_and_probes_do_not() {
+        let change = Change::new(
+            CompareArea::System,
+            "changed",
+            "regolith",
+            json!("3.4"),
+            json!("3.5"),
+        );
+        let check = Skipped {
+            area: Some(CompareArea::Findings),
+            check: Some("APT-001".into()),
+            probe: None,
+            reason: "needs-dpkg".into(),
+        };
+        let doc = document(
+            &[CompareArea::System, CompareArea::Findings],
+            vec![
+                Skipped::area(None, "no-home"),
+                Skipped::area(Some(CompareArea::Sources), NEEDS_FEDORA),
+                check.clone(),
+            ],
+            vec![change],
+        );
+        assert_eq!(
+            summary_line(&doc),
+            "1 change (system: changed 1), 2 findings persisting; skipped: sources"
+        );
+        assert_eq!(explain(&check), None);
+        assert_eq!(
+            explain(&doc.skipped[0]),
+            Some("the home is not a directory in every root side")
+        );
+        // Without a skipped area the line is what it always was.
+        let doc = document(&[CompareArea::System], Vec::new(), Vec::new());
+        assert_eq!(summary_line(&doc), "0 changes");
+    }
 }
