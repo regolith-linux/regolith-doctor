@@ -1,0 +1,18 @@
+#!/usr/bin/make -f
+
+# Like the other Regolith Rust packages, the build uses the distribution's
+# cargo and fetches the crates pinned in Cargo.lock at build time into a
+# CARGO_HOME under debian/.
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+export CARGO_TERM_COLOR = never
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --locked --workspace
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	cargo test --release --locked --workspace
+endif
