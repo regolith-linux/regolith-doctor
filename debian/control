@@ -5,12 +5,12 @@ Maintainer: Regolith Linux <regolith.linux@gmail.com>
 Rules-Requires-Root: no
 Build-Depends:
  debhelper-compat (= 13),
- cargo (>= 1.85),
- rustc (>= 1.85),
+ cargo (>= 1.85) | cargo-1.91,
+ rustc (>= 1.85) | rustc-1.91,
  ca-certificates,
- pkg-config,
+ pkgconf,
  libgtk-4-dev (>= 4.12),
-Standards-Version: 4.7.0
+Standards-Version: 4.7.2
 Homepage: https://github.com/regolith-linux/regolith-doctor
 Vcs-Browser: https://github.com/regolith-linux/regolith-doctor
 Vcs-Git: https://github.com/regolith-linux/regolith-doctor.git
