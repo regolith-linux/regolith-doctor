@@ -8,6 +8,13 @@
 //! [`doctor_core::wm::commands`]: i3's parser for the X11 session, sway's
 //! command words and handlers for the Wayland one.
 //!
+//! A binding whose key the session cannot resolve is left out: no key
+//! press runs its command. That is a key with an unknown keysym or
+//! modifier, as KBD-002 reads it (a variable that leaves the key empty or
+//! glues text to it), and under i3 a line with a flag only sway takes
+//! (`bindsym --no-warn …`), which i3 reads as the key; CFG-012 names
+//! that flag as sway-only.
+//!
 //! - `refused` (error): the window manager would refuse the command.
 //! - `field-code` (warning): an `exec` hands the program a desktop-entry
 //!   field code (`%U`, `%f`…) as a word of its own. Under i3 a code right
@@ -27,6 +34,7 @@ use doctor_core::wm::{Binding, Config, VarKind, Wm};
 use doctor_core::{Context, Evidence, Finding, FixClass, Severity};
 
 use super::{BindingCommands, Facts, is_home, line_evidence, names, proposal, session_name};
+use crate::wm_view::key_resolves;
 
 /// The modes a sway configuration defines besides `default`: its
 /// top-level `mode … {` blocks, empty ones included, and the modes its
@@ -247,6 +255,17 @@ pub(super) fn binding_commands(_cx: &Context, facts: &Facts) -> Vec<Proposal> {
             }
             // A `$name` nothing defines is CFG-007's.
             if names::reports(config, binding.file, binding.line) {
+                continue;
+            }
+            // No key press runs the command of a binding whose key the
+            // session cannot resolve: KBD-002 reports such a binding, and
+            // CFG-012 an i3 line with a flag only sway takes.
+            if config
+                .statements
+                .iter()
+                .find(|s| s.file == binding.file && s.line == binding.line)
+                .is_some_and(|s| !key_resolves(config.session, binding.kind, &s.text))
+            {
                 continue;
             }
             let (severity, message, offending) = match commands::judge(wm, &binding.command, &modes)

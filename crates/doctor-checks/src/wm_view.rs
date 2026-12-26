@@ -596,6 +596,40 @@ fn binding(
     })
 }
 
+/// Whether the key of a binding line (variables replaced) is one `session`
+/// can press, as KBD-002 reads it ([`Binding::keysym`]): known modifiers
+/// and a keysym the session knows, a mouse button, or a keycode. Under i3
+/// a flag only sway takes (`--no-warn`, `--to-code`…) is no flag: i3
+/// reads it as the key, which names no keysym. A line the press model
+/// does not read (an unknown flag, a switch) counts as pressable.
+pub(crate) fn key_resolves(session: Session, kind: BindKind, line: &str) -> bool {
+    if session != Session::Sway
+        && doctor_core::wm::bind::sway_only(line)
+            .iter()
+            .any(|word| word.starts_with("--"))
+    {
+        return false;
+    }
+    let Some((_, combo, _)) = split_binding(line.trim()) else {
+        return true;
+    };
+    let combo = combo.trim_matches('"');
+    match kind {
+        BindKind::Bindsym => match parse_combo(session, combo) {
+            Combo::Key { keysym, .. } => keysym.is_some(),
+            Combo::Mouse => true,
+        },
+        BindKind::Bindcode => {
+            let (mods, key) = combo.rsplit_once('+').unwrap_or(("", combo));
+            key.parse::<u32>().is_ok()
+                && mods
+                    .split('+')
+                    .all(|name| name.is_empty() || modifier_bit(session, name).is_some())
+        }
+        BindKind::Bindswitch => true,
+    }
+}
+
 /// A `bindcode` binding read as [`binding`] reads a `bindsym` one: its
 /// last part is the keycode, in decimal as i3 reads it. `None` when a
 /// modifier is unknown or the keycode is no number.
@@ -715,6 +749,53 @@ mod tests {
     use doctor_core::wm::World;
 
     use super::*;
+
+    #[test]
+    fn keys_resolve_as_the_press_model_reads_them() {
+        use BindKind::{Bindcode, Bindswitch, Bindsym};
+        for (session, kind, line, resolves) in [
+            (Session::I3, Bindsym, "bindsym Mod4+Return exec x", true),
+            (Session::Sway, Bindsym, "bindsym Super+return exec x", true),
+            (Session::I3, Bindsym, "bindsym Mod4+11:<span exec x", false),
+            (
+                Session::I3,
+                Bindsym,
+                "bindsym resize grow height 6 px",
+                false,
+            ),
+            (Session::I3, Bindsym, "bindsym Super+x exec x", false),
+            (Session::I3, Bindsym, "bindsym --release button3 kill", true),
+            (
+                Session::I3,
+                Bindsym,
+                "bindsym --no-warn Mod4+x exec x",
+                false,
+            ),
+            (
+                Session::Sway,
+                Bindsym,
+                "bindsym --no-warn Mod4+x exec x",
+                true,
+            ),
+            // A flag the press model does not read: not judged here.
+            (
+                Session::Sway,
+                Bindsym,
+                "bindsym --input-device=1:1:kb Mod4+x exec x",
+                true,
+            ),
+            (Session::I3, Bindcode, "bindcode Mod4+36 exec x", true),
+            (Session::I3, Bindcode, "bindcode Mod4+x exec x", false),
+            (Session::I3, Bindcode, "bindcode Hyper+36 exec x", false),
+            (Session::Sway, Bindswitch, "bindswitch lid:on exec x", true),
+        ] {
+            assert_eq!(
+                key_resolves(session, kind, line),
+                resolves,
+                "{session:?} {line}"
+            );
+        }
+    }
 
     #[test]
     fn combos_follow_each_window_manager() {
