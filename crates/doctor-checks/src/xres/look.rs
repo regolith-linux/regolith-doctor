@@ -8,7 +8,9 @@
 //!   warning);
 //! - a look whose `root` holds an `#include` the preprocessor cannot
 //!   find: the session's resource step fails and the session stops at
-//!   login (an error; the fix rewrites the include targets);
+//!   login (an error; the fix rewrites the include targets), or, with a
+//!   session script that leaves such a file out, the session loads the
+//!   other resource files without the look's (a warning);
 //! - a setting only i3 can read (a quoted value or a loose pattern): sway
 //!   uses the default look (a warning);
 //! - `regolith.look.path` set to a folder without a `root` file: the
@@ -369,12 +371,41 @@ struct Stop<'m> {
     target: String,
     sessions: Vec<Session>,
     merge: &'m Merge,
+    fatal: bool,
+}
+
+/// The session script library both Regolith sessions load the look with.
+const SESSION_COMMON: &str = "/usr/lib/regolith/regolith-session-common.sh";
+
+/// Whether `session`'s start script stops when the look's `root` fails to
+/// preprocess. Up to Regolith 3.5 the script merges the root with
+/// `xrdb -merge` (i3) or `trawldb --merge` (sway) under `set -e`: the
+/// preprocessor's fatal error fails the merge, and with it the script, so
+/// no session starts. A script that reads the settings layers merges the
+/// root through `xrdb_merge_file` or `trawl_merge_file`, which preprocess
+/// it first, leave it out when that fails and go on with the other files.
+/// A script the doctor cannot read counts as the released one.
+fn root_failure_stops(fs: &RootFs, session: Session) -> bool {
+    let helper = match session {
+        Session::Sway => "trawl_merge_file",
+        _ => "xrdb_merge_file",
+    };
+    let Ok(Some(script)) = fs.read(SESSION_COMMON) else {
+        return true;
+    };
+    !String::from_utf8_lossy(&script).lines().any(|line| {
+        line.trim_start()
+            .strip_prefix(helper)
+            .is_some_and(|rest| rest.trim_start().starts_with("\"$LOOK_STYLE_ROOT_FILE\""))
+    })
 }
 
 /// XRES-006 for a look whose `root` (or a file it includes) has an
 /// `#include` target the preprocessor cannot find: cpp stops with a fatal
 /// error, xrdb or trawldb fails, and with it the session start script
-/// (`set -e`): the session stops at login. The fix rewrites, in the file
+/// (`set -e`): the session stops at login (an error). A start script that
+/// leaves a failed file out ([`root_failure_stops`]) loads the other
+/// resource files instead (a warning). The fix rewrites, in the file
 /// that holds the include, every quoted target the preprocessor cannot
 /// find but a reader would (its `..` taken lexically, as from the `-I`
 /// folder when that folder is missing), to that file: relative to the
@@ -414,11 +445,13 @@ fn stopping_roots(fs: &RootFs, facts: &Facts) -> Vec<Proposal> {
                 continue;
             };
             let path = merge.output.path(loc).to_owned();
+            let fatal = root_failure_stops(fs, session);
             match stops.iter_mut().find(|s| {
                 s.path == path
                     && s.line == loc.line
                     && s.def.path == def.path
                     && s.def.line == def.line
+                    && s.fatal == fatal
             }) {
                 Some(stop) => {
                     if !stop.sessions.contains(&session) {
@@ -432,6 +465,7 @@ fn stopping_roots(fs: &RootFs, facts: &Facts) -> Vec<Proposal> {
                     target,
                     sessions: vec![session],
                     merge,
+                    fatal,
                 }),
             }
         }
@@ -444,6 +478,7 @@ fn stopping_roots(fs: &RootFs, facts: &Facts) -> Vec<Proposal> {
         target,
         sessions,
         merge,
+        fatal,
     } in stops
     {
         let name = text(&def.name);
@@ -492,8 +527,13 @@ fn stopping_roots(fs: &RootFs, facts: &Facts) -> Vec<Proposal> {
                 }
             }
         }
+        let outcome = if fatal {
+            "so it stops with a fatal error, the session's resource step fails, and the session stops at login: no session starts"
+        } else {
+            "so the session skips this look's resource file and keeps the other resource files"
+        };
         let message = format!(
-            "`{name}` selects {}{relative}, but `#include {target}` at {path}:{line} names no file the preprocessor finds (it looks next to the including file and in {}), so the session skips this look's resource file and keeps the other resource files",
+            "`{name}` selects {}{relative}, but `#include {target}` at {path}:{line} names no file the preprocessor finds (it looks next to the including file and in {}), {outcome}",
             dir_of_root(&merge.path),
             home.tilde(&include_dir),
         );
@@ -516,7 +556,11 @@ fn stopping_roots(fs: &RootFs, facts: &Facts) -> Vec<Proposal> {
         };
         let finding = finding(
             LookProblem::ID,
-            Severity::Warning,
+            if fatal {
+                Severity::Error
+            } else {
+                Severity::Warning
+            },
             &sessions,
             message,
             Evidence::file(&def.path)

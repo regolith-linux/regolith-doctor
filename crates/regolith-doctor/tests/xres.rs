@@ -859,15 +859,98 @@ fn terminal_profile_keys_are_known_and_their_dconf_values_checked() {
     assert!(of_check(&tree, "XRES-005").is_empty());
 }
 
+/// The session script library, where both sessions merge the look.
+const SESSION_COMMON: &str = "/usr/lib/regolith/regolith-session-common.sh";
+
+/// How Regolith 3.5's session script merges the look's `root`: straight
+/// into xrdb and trawldb, under the start scripts' `set -e`.
+const SESSION_COMMON_35: &str = "#!/bin/bash\n\
+load_regolith_xres() {\n    if [ -e \"$LOOK_STYLE_ROOT_FILE\" ]; then\n        xrdb -cpp \"$XRES_CPP\" -I\"$USER_XRESOURCE_SEARCH_PATH\" -merge \"$LOOK_STYLE_ROOT_FILE\"\n    fi\n}\n\
+load_regolith_trawlres() {\n    if [ -f \"$LOOK_STYLE_ROOT_FILE\" ]; then\n        trawldb --cpp \"$XRES_CPP\" -I \"$USER_XRESOURCE_SEARCH_PATH\" --merge \"$LOOK_STYLE_ROOT_FILE\" \n    fi\n}\n";
+
+/// How a session script that reads the settings layers merges it: through
+/// helpers that leave a file out when it does not preprocess.
+const SESSION_COMMON_LAYERED: &str = "#!/bin/bash\n\
+load_regolith_xres() {\n    if is_settings_file \"$LOOK_STYLE_ROOT_FILE\"; then\n        xrdb_merge_file \"$LOOK_STYLE_ROOT_FILE\"\n    fi\n}\n\
+load_regolith_trawlres() {\n    if is_settings_file \"$LOOK_STYLE_ROOT_FILE\"; then\n        trawl_merge_file \"$LOOK_STYLE_ROOT_FILE\"\n    fi\n}\n";
+
+#[test]
+fn a_look_root_whose_include_is_missing_stops_the_regolith_3_5_session() {
+    // A real-world configuration: a look root whose include was written
+    // relative to ~/.config/regolith3/Xresources.d, which does not exist.
+    // Regolith 3.5's session script merges the root straight into xrdb and
+    // trawldb under `set -e`: the preprocessor's fatal error ends the
+    // script, and no session starts (seen live on 3.5).
+    let tree = Tree::new("look-root-include-35");
+    let look = "/home/user/.config/regolith3/looks/jb";
+    tree.file(
+        USER_FILE,
+        "regolith.look.path: .config/regolith3/looks/jb\n",
+    )
+    .file(
+        &format!("{look}/root"),
+        "regolith.look: jb\n#include \"../looks/jb/i3xrocks\"\n",
+    )
+    .file(&format!("{look}/i3xrocks"), "i3xrocks.x: 1\n");
+    for script in [Some(SESSION_COMMON_35), None] {
+        if let Some(script) = script {
+            tree.file(SESSION_COMMON, script);
+        } else {
+            std::fs::remove_file(tree.host(SESSION_COMMON)).unwrap();
+        }
+        let (_, json) = tree.json(&["check", "--id", "XRES-006"]);
+        let found = json["findings"].as_array().unwrap();
+        assert_eq!(found.len(), 1, "{script:?}: {found:?}");
+        let message = found[0]["message"].as_str().unwrap();
+        assert_eq!(found[0]["severity"], "error", "{script:?}");
+        assert_eq!(found[0]["sessions"].to_string(), r#"["i3","sway"]"#);
+        assert_eq!(found[0]["fixes"][0]["class"], "guided");
+        assert!(
+            message.contains(
+                "`#include \"../looks/jb/i3xrocks\"` at /home/user/.config/regolith3/looks/jb/root:2"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("the session stops at login: no session starts"),
+            "{script:?}: {message}"
+        );
+    }
+    // A layered script that leaves only the sway look out still stops i3.
+    tree.file(
+        SESSION_COMMON,
+        SESSION_COMMON_35.replace(
+            "trawldb --cpp \"$XRES_CPP\" -I \"$USER_XRESOURCE_SEARCH_PATH\" --merge",
+            "trawl_merge_file",
+        ),
+    );
+    let (_, json) = tree.json(&["check", "--id", "XRES-006"]);
+    let found = json["findings"].as_array().unwrap();
+    let outcomes: Vec<(String, String)> = found
+        .iter()
+        .map(|f| (f["sessions"].to_string(), f["severity"].to_string()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            (r#"["i3"]"#.to_owned(), r#""error""#.to_owned()),
+            (r#"["sway"]"#.to_owned(), r#""warning""#.to_owned())
+        ],
+        "{found:?}"
+    );
+}
+
 #[test]
 fn a_look_root_whose_include_is_missing_drops_its_resources() {
     // jbylsma--dotfiles: a relative look path, which the session reads from
     // the home, and a root whose includes were written relative to
     // ~/.config/regolith3/Xresources.d. That folder does not exist, so the
-    // preprocessor drops the root's resources and the session falls back.
+    // preprocessor drops the root's resources; a session script that reads
+    // the settings layers leaves the root out and goes on.
     let tree = Tree::new("look-root-include");
     let look = "/home/user/.config/regolith3/looks/jb";
     let root = format!("{look}/root");
+    tree.file(SESSION_COMMON, SESSION_COMMON_LAYERED);
     tree.file(USER_FILE, "regolith.look.path: .config/regolith3/looks/jb\n")
         .file(
             &root,
