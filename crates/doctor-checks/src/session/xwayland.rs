@@ -337,7 +337,14 @@ fn competing(path: &str, program: &str, sessions: &[Session]) -> String {
     )
 }
 
+/// The application class a resource name sets, `*` for a name that
+/// matches every application; `None` for Regolith's own keys and for a
+/// line starting with `#`, which the preprocessor passes through: a
+/// commented-out line such as `## gnome.wallpaper: …`.
 fn application_class(name: &str) -> Option<&str> {
+    if name.starts_with('#') {
+        return None;
+    }
     if name.starts_with(['*', '?']) {
         return Some("*");
     }
@@ -501,5 +508,33 @@ mod tests {
             assert_eq!(application_class(name), Some(class));
         }
         assert_eq!(application_class(""), None);
+        assert_eq!(application_class("## gnome.wallpaper"), None);
+        assert_eq!(application_class("#XTerm*background"), None);
+    }
+
+    #[test]
+    fn commented_out_lines_name_no_application() {
+        // A real-world configuration: `## gnome.wallpaper: …` in
+        // ~/.Xresources, a line commented out with `#`, was read as the
+        // application class `## gnome`. The application next to it is
+        // still reported.
+        let tree = fixture::regolith("");
+        tree.file(
+            "/home/user/.Xresources",
+            "## wallpaper\n## gnome.wallpaper: /home/user/pictures/wall.png\nXTerm*background: black\n",
+        );
+        let found = fixture::run(&XwaylandResources, &tree);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].message.ends_with("~/.Xresources for XTerm"),
+            "{}",
+            found[0].message
+        );
+        assert_eq!(found[0].evidence[0].line, Some(3));
+        tree.file(
+            "/home/user/.Xresources",
+            "## gnome.wallpaper: /home/user/pictures/wall.png\nregolith.look.path: /usr/share/regolith-look/default\n",
+        );
+        assert!(fixture::run(&XwaylandResources, &tree).is_empty());
     }
 }
