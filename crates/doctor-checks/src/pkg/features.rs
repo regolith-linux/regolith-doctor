@@ -20,9 +20,17 @@
 //!   quotes around it when it lies wholly inside one pair). The program is
 //!   found as for exec lines ([`wm::program_words`]); the words after it are
 //!   its arguments. A program word holding `$` or a backquote runs nothing.
+//!   Wrappers that run another program unchanged (`timeout`, `env`, `nice`,
+//!   with their options) are passed over, and a program named after a
+//!   launcher (`ulauncher-toggle`) counts as that launcher.
 //! - **Exec lines and autostart.** Every word of an `exec` or `exec_always`
 //!   line, cut at blanks and at `;`, `&` and `|`, counts as started, and so
 //!   does the program of each autostart entry the session starts.
+//! - **The user's program.** A shipped binding in force (or, for the
+//!   compositor, a shipped exec line) that still runs the feature's
+//!   `wm.program.*` resource (`launcher.app`, `terminal`, `settings`,
+//!   `compositor`) provides the feature when the user's own resources set
+//!   that resource to any program: the user chose what it runs.
 //!
 //! The provider names come from `data/packages.toml`. The check reads files
 //! only; notifications, the polkit agent, lid handling, the session's
@@ -121,6 +129,12 @@ const NO_COMPOSITOR: &str = "regolith-compositor-none";
 
 /// The resource naming the session's terminal.
 const TERMINAL_RESOURCE: &str = "wm.program.terminal";
+
+/// The resources naming the program a shipped binding or exec line runs
+/// for a feature.
+const LAUNCHER_RESOURCE: &str = "wm.program.launcher.app";
+const SETTINGS_RESOURCE: &str = "wm.program.settings";
+const COMPOSITOR_RESOURCE: &str = "wm.program.compositor";
 
 /// The block name of the X11 bar's clock.
 const CLOCK_BLOCK: &str = "time";
@@ -250,10 +264,12 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
     for config in facts.configs.iter().filter(|c| builds_on_regolith(c)) {
         let session = config.session;
         let wm = Wm::of(session);
-        let runs: Vec<Run> = in_force(config)
-            .into_iter()
+        let bindings = in_force(config);
+        let runs: Vec<Run> = bindings
+            .iter()
             .flat_map(|b| binding_runs(&b.command))
             .collect();
+        let chosen = |key: &str| user_chose(&facts, config, &bindings, key);
         let words: Vec<String> = config
             .execs
             .iter()
@@ -277,12 +293,14 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
             };
             let provided = match role {
                 Role::Bar => !config.bars.is_empty() || starts(&BARS)?,
-                Role::Launcher => runs.iter().any(is_launcher),
+                Role::Launcher => runs.iter().any(is_launcher) || chosen(LAUNCHER_RESOURCE),
                 Role::Terminal => {
-                    runs.iter().any(|r| TERMINALS.contains(&r.program.as_str())) || {
-                        let own = user_terminal(cx, &facts, session);
-                        own.is_some_and(|own| runs.iter().any(|r| r.program == own))
-                    }
+                    runs.iter().any(|r| TERMINALS.contains(&r.program.as_str()))
+                        || chosen(TERMINAL_RESOURCE)
+                        || {
+                            let own = user_terminal(cx, &facts, session);
+                            own.is_some_and(|own| runs.iter().any(|r| r.program == own))
+                        }
                 }
                 Role::Settings => {
                     if !SETTINGS_APPS.iter().any(|app| installed(app)) {
@@ -297,6 +315,7 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                     }
                     runs.iter()
                         .any(|r| SETTINGS_APPS.contains(&r.program.as_str()))
+                        || chosen(SETTINGS_RESOURCE)
                 }
                 Role::Compositor => {
                     let programs: Vec<_> = config
@@ -313,6 +332,7 @@ pub(super) fn fixes(cx: &Context) -> Result<Vec<Proposal>, CheckError> {
                         }
                     }
                     installed(NO_COMPOSITOR)
+                        || chosen(COMPOSITOR_RESOURCE)
                         || (init_word && init_exists)
                         || programs
                             .iter()
@@ -581,7 +601,7 @@ fn binding_runs(command: &str) -> Vec<Run> {
                 return None;
             }
             let words = wm::program_words(unquote_whole(rest.trim()));
-            let (program, args) = words.split_first()?;
+            let (program, args) = without_wrappers(&words).split_first()?;
             if program.is_empty() || program.contains(['$', '`']) {
                 return None;
             }
@@ -684,8 +704,78 @@ fn is_launcher(run: &Run) -> bool {
             last_option(&run.args, &["--show", "-S"], &["--show="], None),
             Some("drun" | "run")
         ),
-        program => LAUNCHERS.contains(&program),
+        // A wrapper named after its launcher (`ulauncher-toggle`) opens it.
+        program => LAUNCHERS.iter().any(|name| program.starts_with(name)),
     }
+}
+
+/// The words of a command from its program on, past the wrappers that run
+/// another program unchanged: `timeout` with its options and duration,
+/// `env` with its options and `NAME=value` words, and `nice` with its
+/// adjustment, each as often as they come.
+fn without_wrappers(words: &[String]) -> &[String] {
+    let mut rest = words;
+    loop {
+        let Some(first) = rest.first() else {
+            return rest;
+        };
+        // Options that take the next word as their value.
+        let (with_value, value_after): (&[&str], bool) = match wm::base_name(first) {
+            "timeout" => (&["-s", "--signal", "-k", "--kill-after"], true),
+            "env" => (&["-u", "--unset", "-C", "--chdir"], false),
+            "nice" => (&["-n", "--adjustment"], false),
+            _ => return rest,
+        };
+        let env = wm::base_name(first) == "env";
+        rest = &rest[1..];
+        while let Some(word) = rest
+            .first()
+            .filter(|w| w.starts_with('-') || (env && w.contains('=')))
+        {
+            let skip = if with_value.contains(&word.as_str()) {
+                2
+            } else {
+                1
+            };
+            rest = &rest[skip.min(rest.len())..];
+        }
+        // `timeout` takes its duration before the program.
+        if value_after && !rest.is_empty() {
+            rest = &rest[1..];
+        }
+    }
+}
+
+/// Whether a shipped binding in force, or a shipped exec line, still runs
+/// the program the resource `key` names, and the user's own resources (a
+/// file in the home) set that resource to a program: the feature runs the
+/// program the user chose, whatever it is.
+fn user_chose(facts: &Facts, config: &Config, bindings: &[&Binding], key: &str) -> bool {
+    let chosen = |uses: &[usize]| {
+        uses.iter().any(|&index| {
+            let variable = &config.variables[index];
+            variable.resource.as_ref().is_some_and(|resource| {
+                resource.key == key
+                    && !resource.uses_default
+                    && resource
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| facts.world.in_home(&source.path))
+            }) && !variable.value.trim().is_empty()
+        })
+    };
+    let shipped = |file: usize| config.files[file].kind == FileRole::Shipped;
+    bindings
+        .iter()
+        .any(|binding| shipped(binding.file) && chosen(&binding.uses))
+        || config.execs.iter().any(|exec| {
+            shipped(exec.file)
+                && config
+                    .statements
+                    .iter()
+                    .find(|s| s.file == exec.file && s.line == exec.line)
+                    .is_some_and(|statement| chosen(&statement.uses))
+        })
 }
 
 fn ilia_page_option(args: &[String]) -> Option<&str> {

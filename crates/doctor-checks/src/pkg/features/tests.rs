@@ -322,6 +322,110 @@ fn the_users_own_terminal_resource_counts() {
 }
 
 #[test]
+fn a_program_the_user_chose_for_a_shipped_binding_provides_the_feature() {
+    // A real-world configuration: the user's Xresources point the shipped
+    // launcher, terminal and compositor at their own scripts, which carry
+    // no known program name.
+    let tree = tree();
+    for wm in ["i3", "sway"] {
+        tree.file(
+            &format!("/usr/share/regolith/{wm}/config.d/20_ilia"),
+            "set_from_resource $wm.program.launcher.app wm.program.launcher.app ilia -p apps\n\
+             bindsym $mod+space exec --no-startup-id $wm.program.launcher.app -t /x.css\n",
+        );
+    }
+    tree.file(
+        "/usr/share/regolith/common/config.d/15_base_launchers",
+        "set_from_resource $wm.program.terminal wm.program.terminal /usr/bin/x-terminal-emulator\n\
+         bindsym $mod+Return exec --no-startup-id systemd-run --user --scope $wm.program.terminal\n",
+    )
+    .file(
+        "/usr/share/regolith/i3/config.d/80_compositor",
+        "set_from_resource $wm.program.compositor wm.program.compositor /usr/share/regolith-compositor/init\n\
+         exec_always --no-startup-id regolith-compositor-stop-replaced; $wm.program.compositor\n",
+    );
+    assert_eq!(rows(&tree), []);
+    let chosen = "wm.program.launcher.app: ~/.config/regolith3/rofi/launcher.sh apps\n\
+                  wm.program.terminal: $HOME/.local/bin/kitty -d $($HOME/.local/bin/cwd.sh)\n\
+                  wm.program.compositor: ~/.config/regolith3/compositor.sh\n";
+    let xresources = format!("{HOME}/.config/regolith3/Xresources");
+    tree.file(&xresources, chosen);
+    assert_eq!(rows(&tree), []);
+    // The same values from a look are no choice of the user's.
+    std::fs::remove_file(tree.host(&xresources)).unwrap();
+    tree.file("/usr/share/regolith-look/default/root", chosen);
+    let roles: Vec<(String, Option<String>)> = rows(&tree)
+        .into_iter()
+        .map(|r| (r.0, r.2[0].clone()))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            ("i3".to_owned(), s("launcher")),
+            ("i3".to_owned(), s("terminal")),
+            ("i3".to_owned(), s("compositor")),
+            ("sway".to_owned(), s("launcher")),
+            ("sway".to_owned(), s("terminal")),
+        ]
+    );
+    // A user resource no shipped binding runs any more provides nothing.
+    std::fs::remove_file(tree.host("/usr/share/regolith-look/default/root")).unwrap();
+    tree.file(&xresources, chosen);
+    for wm in ["i3", "sway"] {
+        std::fs::remove_file(tree.host(&format!("/usr/share/regolith/{wm}/config.d/20_ilia")))
+            .unwrap();
+    }
+    let roles: Vec<(String, Option<String>)> = rows(&tree)
+        .into_iter()
+        .map(|r| (r.0, r.2[0].clone()))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            ("i3".to_owned(), s("launcher")),
+            ("sway".to_owned(), s("launcher")),
+        ]
+    );
+}
+
+#[test]
+fn wrappers_and_launcher_named_wrappers_still_open_the_launcher() {
+    let tree = tree();
+    for wm in ["i3", "sway"] {
+        std::fs::remove_file(tree.host(&format!("/usr/share/regolith/{wm}/config.d/20_ilia")))
+            .unwrap();
+    }
+    assert_eq!(rows(&tree).len(), 2);
+    let bind = |line: &str| {
+        tree.file(
+            &format!("{HOME}/.config/regolith3/common-wm/config.d/20_mine"),
+            line,
+        );
+        rows(&tree).len()
+    };
+    assert_eq!(
+        bind("bindsym $mod+space exec /usr/bin/timeout 5 ilia -p apps\n"),
+        0
+    );
+    assert_eq!(
+        bind("bindsym $mod+space exec timeout -k 2 5s ilia -p apps\n"),
+        0
+    );
+    assert_eq!(bind("bindsym $mod+space exec ulauncher-toggle\n"), 0);
+    assert_eq!(
+        bind("bindsym $mod+space exec nice -n 5 env -u X A=1 fuzzel\n"),
+        0
+    );
+    assert_eq!(
+        bind("bindsym $mod+space exec env nice -5 rofi -show drun\n"),
+        0
+    );
+    // A wrapper around something else is not a launcher.
+    assert_eq!(bind("bindsym $mod+space exec timeout 5 ilia -p power\n"), 2);
+    assert_eq!(bind("bindsym $mod+space exec nice xterm\n"), 2);
+}
+
+#[test]
 fn settings_keys_and_their_provider() {
     let tree = tree();
     for wm in ["i3", "sway"] {
