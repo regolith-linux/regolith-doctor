@@ -2618,6 +2618,74 @@ fn binding_commands_leave_undefined_names_to_cfg_007() {
 }
 
 #[test]
+fn binding_commands_leave_out_keys_the_session_cannot_resolve() {
+    // A real-world configuration: workspace 11 bound through `$ws11_key`,
+    // which nothing defines, so the session replaces `$ws11` and glues
+    // `_key` to the workspace name; a resize binding on
+    // `wm.binding.up`, left empty in the Xresources; and an i3 binding
+    // with sway's `--no-warn`, which i3 reads as the key. No key press
+    // runs these commands, so they are not judged; the `bash -c` binding
+    // whose `;` i3 splits is still refused.
+    let t = tree(BOTH_INSTALLED);
+    t.file(
+        "/home/user/.config/regolith3/Xresources",
+        "wm.binding.up:\n",
+    )
+    .file(
+        &format!("{UC}/30_navigation"),
+        "set $ws11 11:<span font_desc='Mono 15'>A</span>\n\
+         bindsym $mod+$ws11_key workspace number $ws11\n\
+         set_from_resource $wm.binding.up wm.binding.up k\n\
+         bindsym $wm.binding.up resize grow height 6 px or 6 ppt\n\
+         bindsym $mod+b exec bash -c 'sleep 1; echo hi'\n",
+    )
+    .file(
+        &format!("{UI}/99_custom"),
+        "bindsym --no-warn $mod+Shift+Return exec firefox\n",
+    );
+    let found = findings(&BindingCommands, &t);
+    assert_eq!(
+        summary(&found),
+        [(
+            Severity::Error,
+            vec![Session::I3],
+            format!("{UC}/30_navigation"),
+            Some(5)
+        )],
+        "{found:#?}"
+    );
+    assert!(found[0].message.contains("stops at \"echo\""), "{found:?}");
+    // A key that resolves has its command judged again.
+    t.file(
+        "/home/user/.config/regolith3/Xresources",
+        "wm.binding.up: k\n",
+    )
+    .file(
+        &format!("{UI}/99_custom"),
+        "bindsym $mod+Shift+Return exec firefox\nbindsym $mod+g grow height 6 px\n",
+    );
+    let found = findings(&BindingCommands, &t);
+    assert_eq!(
+        summary(&found),
+        [
+            (
+                Severity::Error,
+                vec![Session::I3],
+                format!("{UC}/30_navigation"),
+                Some(5)
+            ),
+            (
+                Severity::Error,
+                vec![Session::I3],
+                format!("{UI}/99_custom"),
+                Some(2)
+            ),
+        ],
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn sway_modes_count_with_or_without_bindings() {
     let t = tree(BOTH_INSTALLED);
     t.file(
