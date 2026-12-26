@@ -634,6 +634,16 @@ impl World {
         }
     }
 
+    /// The same installation without a home: what the stock root
+    /// configuration loads with every shipped partial in force.
+    pub fn without_home(&self) -> World {
+        World {
+            home: None,
+            home_real: None,
+            ..self.clone()
+        }
+    }
+
     /// Whether a session is installed.
     pub fn is_installed(&self, session: Session) -> bool {
         self.installed.contains(&session)

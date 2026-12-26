@@ -6,15 +6,19 @@
 //! reads is supplied, so editing the default in a copied partial or root
 //! configuration (a gap size, the bar position, a workspace name) changes
 //! nothing: the resolver's value wins. The check reports a user line whose
-//! default differs from the value in effect and from the stock default of
-//! the key (so an unchanged copy of a stock line stays silent), and says
-//! which Xresources line would put the default in force. Lines CFG-007
+//! default differs from the value in effect and from every stock default
+//! of the key in the session, loaded or not (so an unchanged copy of a
+//! stock line stays silent), and says which Xresources line would put the
+//! default in force. An empty default counts as none, and a `:`
+//! placeholder whose value the user sets in their own resources is no
+//! edit: neither is reported. Lines CFG-007
 //! reports (a Regolith 2 key) are left to it; CFG-012's first rule is
 //! silent for the lines reported here.
 
 use std::collections::{HashMap, HashSet};
 
 use doctor_core::fix::Proposal;
+use doctor_core::session::settings::Layer;
 use doctor_core::wm::lines::strip_quotes;
 use doctor_core::wm::{Config, Role, VarKind, Wm};
 use doctor_core::xres::session::{Resolved, resolve};
@@ -30,8 +34,10 @@ struct Overridden {
 }
 
 /// The defaults the stock configuration of a session declares for each
-/// key: the shipped files it loads, and the stock root configuration,
-/// which counts even when a user root configuration replaces it.
+/// key, loaded or not: the shipped files the session loads, and the stock
+/// root configuration with every shipped partial, as it reads without a
+/// home. Those count even when a user root configuration replaces the
+/// stock one or a user partial of the same name replaces a shipped one.
 fn stock_defaults(cx: &Context, facts: &Facts, config: &Config) -> HashMap<String, Vec<String>> {
     let mut stock: HashMap<String, Vec<String>> = HashMap::new();
     let mut add = |c: &Config, role: Role| {
@@ -48,13 +54,16 @@ fn stock_defaults(cx: &Context, facts: &Facts, config: &Config) -> HashMap<Strin
         }
     };
     add(config, Role::Shipped);
-    if config.root.as_ref().is_some_and(|r| r.user) {
-        let path = format!("/etc/regolith/{}/config", Wm::of(config.session).name());
-        let stock_config = facts.world.config_from(&cx.fs, config.session, &path);
-        add(&stock_config, Role::Root);
-    } else {
+    if !config.root.as_ref().is_some_and(|r| r.user) {
         add(config, Role::Root);
     }
+    let path = format!("/etc/regolith/{}/config", Wm::of(config.session).name());
+    let stock_config = facts
+        .world
+        .without_home()
+        .config_from(&cx.fs, config.session, &path);
+    add(&stock_config, Role::Root);
+    add(&stock_config, Role::Shipped);
     stock
 }
 
@@ -134,6 +143,20 @@ pub(super) fn edited_defaults(cx: &Context, facts: &Facts) -> Vec<Proposal> {
         };
         let definition = &entry.definition;
         let wanted = strip_quotes(default.trim());
+        // An empty default is no default: there is nothing to put in
+        // force, and an empty resource value would set an empty stylesheet
+        // or colour. CFG-012 leaves the line alone too.
+        if wanted.trim().is_empty() {
+            continue;
+        }
+        // A `:` placeholder (the shell's no-op) whose value the user sets in
+        // their own resources is a slot the user fills, not an edit.
+        if wanted == ":"
+            && (resolved.layers.layer_of(&definition.path) == Some(Layer::User)
+                || facts.world.in_home(&definition.path))
+        {
+            continue;
+        }
         let user_file = resolved.layers.user_path("Xresources");
         let line = format!("{key}: {wanted}");
         let advice = if user_file.as_deref() == Some(definition.path.as_str()) {
@@ -311,6 +334,69 @@ mod tests {
             "set_from_resource $i3-wm.gap i3-wm.gaps.inner.size 20\n",
         );
         assert!(found(&EditedDefault, &t).is_empty());
+    }
+
+    #[test]
+    fn unchanged_stock_lines_empty_defaults_and_filled_placeholders_are_not_edits() {
+        // A real-world configuration: a user i3 root configuration that
+        // includes no shipped partial, holding unchanged copies of shipped
+        // lines; a copied line with an empty default and one with a `:`
+        // placeholder the user fills in their own Xresources. None of
+        // these is an edited default; the edited workspace name next to
+        // them is.
+        let t = tree();
+        let root = "/home/user/.config/regolith3/i3/config";
+        t.file(
+            XR,
+            "wm.gaps.inner.size: 7\nwm.workspace.01.name: 1: one\nwm.bar.mode: hide\n\
+             wm.client.focused.color.child_border: #ff0000\nwm.program.1: /snap/bin/slack -u\n",
+        )
+        .file(
+            "/usr/share/regolith/common/config.d/40_borders",
+            "set_from_resource $b wm.client.focused.color.child_border #000000\n",
+        )
+        .file(
+            root,
+            "set_from_resource $gap wm.gaps.inner.size 5\nset_from_resource $barmode wm.bar.mode dock\n",
+        )
+        .file(
+            &format!("{UC}/50_mine"),
+            "set_from_resource $border wm.client.focused.color.child_border\n\
+             set_from_resource $border2 wm.client.focused.color.child_border \"\"\n\
+             set_from_resource $p1 wm.program.1 :\n\
+             set_from_resource $ws1 wm.workspace.01.name \"1: Browser\"\n",
+        );
+        let edited = found(&EditedDefault, &t);
+        assert_eq!(
+            places(&edited),
+            [(
+                vec![Session::Sway],
+                vec![(format!("{UC}/50_mine"), Some(4)), (XR.to_owned(), Some(2))]
+            )],
+            "{edited:#?}"
+        );
+        // No advice writes an empty value, and CFG-012 stays silent on
+        // the empty defaults.
+        let parity = found(&OneSession, &t);
+        assert!(
+            parity.iter().all(|f| !f.message.contains("child_border")),
+            "{parity:#?}"
+        );
+        // A `:` placeholder the look fills is still an edited default.
+        std::fs::remove_file(t.path(root)).unwrap();
+        let look = "/usr/share/regolith-look/default/root";
+        t.file(
+            XR,
+            "regolith.look.path: /usr/share/regolith-look/default\nwm.gaps.inner.size: 7\n",
+        )
+        .file(look, "wm.program.1: /usr/bin/foot\n")
+        .file(
+            &format!("{UC}/50_mine"),
+            "set_from_resource $p1 wm.program.1 :\n",
+        );
+        let edited = found(&EditedDefault, &t);
+        assert_eq!(edited.len(), 2, "{edited:#?}");
+        assert!(edited[0].message.contains("add `wm.program.1: :`"));
     }
 
     #[test]
